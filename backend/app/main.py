@@ -250,26 +250,31 @@ def cutout(dia_source_id: int, kind: str):
 
 
 async def refresh_calendar_range(start: date, end: date) -> None:
-    """Populate cached daily detection totals using broker-compatible AstroQL."""
+    """Populate daily totals from the broker's alert ingestion timestamp."""
     job = (start.isoformat(), end.isoformat())
     if job in calendar_jobs:
         return
     calendar_jobs.add(job)
     try:
         computed_on = datetime.now(timezone.utc).date().isoformat()
-        first_mjd, last_mjd = (start - MJD_EPOCH).days, (end - MJD_EPOCH).days
+        start_timestamp = datetime.combine(start, datetime.min.time(), timezone.utc).isoformat()
+        end_timestamp = datetime.combine(end, datetime.min.time(), timezone.utc).isoformat()
         rows = await adss_rows(f"""
-            SELECT midpoint_mjd_tai
-            FROM arandu.dia_source
-            WHERE midpoint_mjd_tai >= {first_mjd}
-              AND midpoint_mjd_tai < {last_mjd}
+            SELECT DATE_TRUNC('day', ingested_at) AS day, COUNT(*) AS detections
+            FROM arandu.alert
+            WHERE ingested_at >= '{start_timestamp}'
+              AND ingested_at < '{end_timestamp}'
+            GROUP BY DATE_TRUNC('day', ingested_at)
         """)
         counts = {start + timedelta(days=offset): 0 for offset in range((end - start).days)}
         for row in rows:
-            midpoint = float(row["midpoint_mjd_tai"])
-            day = MJD_EPOCH + timedelta(days=int(midpoint))
+            value = row.get("day")
+            if isinstance(value, datetime):
+                day = value.astimezone(timezone.utc).date() if value.tzinfo else value.date()
+            else:
+                day = datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
             if day in counts:
-                counts[day] += 1
+                counts[day] = int(row.get("detections") or 0)
         for day, count in counts.items():
             key = day.isoformat()
             calendar_cache[key] = {
@@ -284,16 +289,16 @@ async def refresh_calendar_range(start: date, end: date) -> None:
 
 
 async def calendar_detection_count(day: date) -> int:
-    """Return the current detection count for one UTC calendar day."""
-    first_mjd = (day - MJD_EPOCH).days
-    last_mjd = (day + timedelta(days=1) - MJD_EPOCH).days
+    """Return the number of alerts ingested during one UTC calendar day."""
+    start_timestamp = datetime.combine(day, datetime.min.time(), timezone.utc).isoformat()
+    end_timestamp = datetime.combine(day + timedelta(days=1), datetime.min.time(), timezone.utc).isoformat()
     rows = await adss_rows(f"""
-        SELECT midpoint_mjd_tai
-        FROM arandu.dia_source
-        WHERE midpoint_mjd_tai >= {first_mjd}
-          AND midpoint_mjd_tai < {last_mjd}
+        SELECT COUNT(*) AS detections
+        FROM arandu.alert
+        WHERE ingested_at >= '{start_timestamp}'
+          AND ingested_at < '{end_timestamp}'
     """)
-    return len(rows)
+    return int(rows[0].get("detections") or 0) if rows else 0
 
 
 async def run_calendar_refresh_loop() -> None:
@@ -357,6 +362,7 @@ async def cone_search(payload: ConeSearch):
         ra, dec = np.deg2rad([float(item["ra"]), float(item["dec"])])
         cosine = np.sin(dec0) * np.sin(dec) + np.cos(dec0) * np.cos(dec) * np.cos(ra - ra0)
         item["separation_arcsec"] = float(np.rad2deg(np.arccos(np.clip(cosine, -1, 1))) * 3600)
+    result = await enrich_search_objects(result)
     result.sort(key=lambda item: item["separation_arcsec"])
     return {"objects": result}
 
@@ -381,7 +387,34 @@ async def objects_by_ids(object_ids: list[int]) -> list[dict[str, Any]]:
         FROM arandu.dia_object WHERE dia_object_id IN ({identifiers})
     """)
     by_id = {int(row["dia_object_id"]): row for row in rows}
-    return [by_id[item] for item in object_ids if item in by_id]
+    return await enrich_search_objects([by_id[item] for item in object_ids if item in by_id])
+
+
+async def enrich_search_objects(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach the latest alert epoch and Arandu publication time to result rows."""
+    object_ids = [int(item["dia_object_id"]) for item in objects if item.get("dia_object_id") is not None]
+    if not object_ids:
+        return objects
+    identifiers = ", ".join(str(item) for item in object_ids)
+    alert_rows = await adss_rows(f"""
+        SELECT s.dia_object_id, s.dia_source_id, s.midpoint_mjd_tai, a.ingested_at
+        FROM arandu.dia_source AS s
+        JOIN arandu.alert AS a ON a.dia_source_id = s.dia_source_id
+        WHERE s.dia_object_id IN ({identifiers}) AND a.ingested_at IS NOT NULL
+        ORDER BY a.ingested_at DESC
+    """)
+    latest_by_object: dict[int, dict[str, Any]] = {}
+    for row in alert_rows:
+        object_id = int(row["dia_object_id"])
+        if object_id not in latest_by_object:
+            latest_by_object[object_id] = row
+    for item in objects:
+        latest = latest_by_object.get(int(item["dia_object_id"]))
+        if latest:
+            item["last_alert_dia_source_id"] = latest.get("dia_source_id")
+            item["last_alert_mjd_tai"] = latest.get("midpoint_mjd_tai")
+            item["last_published_at"] = latest.get("ingested_at")
+    return objects
 
 
 @app.post("/api/search/discovery")
