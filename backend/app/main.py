@@ -28,6 +28,12 @@ CALENDAR_CACHE_LOOKBACK_DAYS = int(os.getenv("CALENDAR_CACHE_LOOKBACK_DAYS", "37
 # overrides this with its read-only /monitor-data bind mount.
 MONITOR_HISTORY_PATH = Path(os.getenv("MONITOR_HISTORY_PATH", "/home/schwarz/arandu/data/monitor-history.jsonl"))
 MONITOR_HISTORY_MAX_SAMPLES = max(1, int(os.getenv("MONITOR_HISTORY_MAX_SAMPLES", "1440")))
+CUTOUTS_DIR = Path(os.getenv("CUTOUTS_DIR", "/mnt/data/arandu/cutouts")).resolve()
+FAST_ENRICHER_CONFIG = os.getenv("ENRICHER_PLUGINS", "arandu.enrichers.detection_quality")
+SLOW_ENRICHER_CONFIG = os.getenv(
+    "SLOW_ENRICHMENT_TARGETS",
+    '{"classifier":"arandu.enrichers.simple_classifier","lightcurve":"arandu.enrichers.lightcurve_summary"}',
+)
 
 # Calendar totals belong to the server, not an individual browser session.
 # Deploy Redis or another shared cache when using more than one API process.
@@ -96,7 +102,50 @@ def health():
 
 def monitor_ok(snapshot: dict[str, Any]) -> bool:
     """Return whether every primary dependency reported healthy in a sample."""
-    return all(snapshot.get(name, {}).get("ok") is True for name in ("raw_stream", "ingest_stream", "postgres"))
+    return all(
+        snapshot.get(name, {}).get("exists") is True if name == "cutouts"
+        else snapshot.get(name, {}).get("ok") is True
+        for name in ("raw_stream", "ingest_stream", "postgres", "cutouts")
+    )
+
+
+def monitor_is_fresh(snapshot: dict[str, Any]) -> bool:
+    try:
+        timestamp = datetime.fromisoformat(snapshot["timestamp"].replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) - timestamp <= timedelta(minutes=3)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def configured_enrichers() -> dict[str, dict[str, str]]:
+    """Describe both fast and late stages configured by the broker."""
+    configured: dict[str, dict[str, str]] = {}
+    for module in FAST_ENRICHER_CONFIG.split(","):
+        module = module.strip()
+        if module:
+            name = module.rsplit(".", 1)[-1].replace("_", "-")
+            configured[name] = {"phase": "fast", "module": module}
+    try:
+        targets = json.loads(SLOW_ENRICHER_CONFIG)
+    except json.JSONDecodeError:
+        targets = {}
+    if isinstance(targets, dict):
+        for target, module in targets.items():
+            if isinstance(module, str):
+                name = module.rsplit(".", 1)[-1].replace("_", "-")
+                name = {"simple-classifier": "simple-transient-classifier", "lightcurve-summary": "lightcurve-summary"}.get(name, target)
+                configured[name] = {"phase": "late", "module": module, "target": target}
+    return configured
+
+
+def enrich_status(snapshot: dict[str, Any]) -> dict[str, Any]:
+    metrics = dict(snapshot.get("metrics") or {})
+    plugins = dict(metrics.get("enricher_plugins") or {})
+    configured = configured_enrichers()
+    for name, details in configured.items():
+        plugins.setdefault(name, {**details, "status": "configured"})
+    metrics["enricher_plugins"] = plugins
+    return metrics
 
 
 def read_monitor_history() -> list[dict[str, Any]]:
@@ -128,7 +177,8 @@ def monitor_status():
     if not samples:
         raise HTTPException(status_code=503, detail="Monitor history does not contain any valid samples yet.")
 
-    latest = samples[-1]
+    latest = dict(samples[-1])
+    latest["metrics"] = enrich_status(latest)
     history = [
         {
             "timestamp": sample["timestamp"],
@@ -137,20 +187,23 @@ def monitor_status():
                 "processing": sample.get("ingest_stream", {}).get("ok") is True,
                 "catalog": sample.get("postgres", {}).get("ok") is True,
                 "cutouts": sample.get("cutouts", {}).get("exists") is True,
+                "delivery": sample.get("delivery_stream", {}).get("ok") is True,
             },
             "queue": {
                 "alerts": sample.get("raw_stream", {}).get("length", 0),
                 "processing": sample.get("ingest_stream", {}).get("length", 0),
+                "delivery": sample.get("delivery_stream", {}).get("length", 0),
             },
         }
         for sample in samples
     ]
-    return {
+    return JSONResponse(content={
         "latest": latest,
         "history": history,
         "sample_count": len(samples),
-        "all_services_healthy": monitor_ok(latest),
-    }
+        "all_services_healthy": monitor_ok(latest) and monitor_is_fresh(latest),
+        "monitor_stale": not monitor_is_fresh(latest),
+    }, headers={"Cache-Control": "no-store, max-age=0"})
 
 
 def documentation_file(relative_path: str) -> Path:
@@ -185,47 +238,47 @@ def documentation_asset(asset_path: str):
     return FileResponse(documentation_file(asset_path), headers={"Cache-Control": "no-store, max-age=0"})
 
 
-async def refresh_calendar_range(start: date, end: date) -> None:
-    """Populate cached daily detection totals without fetching every source.
+@app.get("/api/cutouts/{dia_source_id}/{kind}.fits")
+def cutout(dia_source_id: int, kind: str):
+    """Serve a cutout through the API in both Vite and production deployments."""
+    if kind not in {"science", "template", "difference"}:
+        raise HTTPException(status_code=404, detail="Cutout not found.")
+    file = (CUTOUTS_DIR / str(dia_source_id) / f"{kind}.fits").resolve()
+    if not file.is_relative_to(CUTOUTS_DIR) or not file.is_file():
+        raise HTTPException(status_code=404, detail="Cutout not found.")
+    return FileResponse(file, media_type="application/fits", headers={"Cache-Control": "no-store, max-age=0"})
 
-    A count is issued for each UTC day so its range predicate can use the
-    ``dia_source.midpoint_mjd_tai`` index.  This avoids the former query which
-    transferred every source in a month and then counted them in this process.
-    AstroQL's aggregate support is portable; date truncation and DISTINCT are
-    not, so object totals are deliberately not computed here.
-    """
+
+async def refresh_calendar_range(start: date, end: date) -> None:
+    """Populate cached daily detection totals using broker-compatible AstroQL."""
     job = (start.isoformat(), end.isoformat())
     if job in calendar_jobs:
         return
     calendar_jobs.add(job)
     try:
         computed_on = datetime.now(timezone.utc).date().isoformat()
-        semaphore = asyncio.Semaphore(8)
-
-        async def refresh_day(day: date) -> None:
+        first_mjd, last_mjd = (start - MJD_EPOCH).days, (end - MJD_EPOCH).days
+        rows = await adss_rows(f"""
+            SELECT midpoint_mjd_tai
+            FROM arandu.dia_source
+            WHERE midpoint_mjd_tai >= {first_mjd}
+              AND midpoint_mjd_tai < {last_mjd}
+        """)
+        counts = {start + timedelta(days=offset): 0 for offset in range((end - start).days)}
+        for row in rows:
+            midpoint = float(row["midpoint_mjd_tai"])
+            day = MJD_EPOCH + timedelta(days=int(midpoint))
+            if day in counts:
+                counts[day] += 1
+        for day, count in counts.items():
             key = day.isoformat()
-            if calendar_cache.get(key, {}).get("computed_on") == computed_on:
-                return
-            first_mjd, last_mjd = (day - MJD_EPOCH).days, (day + timedelta(days=1) - MJD_EPOCH).days
-            try:
-                async with semaphore:
-                    rows = await adss_rows(f"""
-                        SELECT COUNT(dia_source.midpoint_mjd_tai) AS detections
-                        FROM arandu.dia_source
-                        WHERE midpoint_mjd_tai >= {first_mjd}
-                          AND midpoint_mjd_tai < {last_mjd}
-                    """)
-                count = int(rows[0]["detections"]) if rows else 0
-                calendar_cache[key] = {
-                    "computed_on": computed_on,
-                    "value": {"day": key, "detections": count},
-                }
-            except (HTTPException, KeyError, TypeError, ValueError):
-                # Keep a prior completed value if this individual day fails.
-                # One bad query must not prevent the rest of a range caching.
-                return
-
-        await asyncio.gather(*(refresh_day(start + timedelta(days=offset)) for offset in range((end - start).days)))
+            calendar_cache[key] = {
+                "computed_on": computed_on,
+                "value": {"day": key, "detections": count},
+            }
+    except (HTTPException, KeyError, TypeError, ValueError):
+        # Keep prior completed values if the broker query is temporarily down.
+        return
     finally:
         calendar_jobs.discard(job)
 
@@ -235,12 +288,12 @@ async def calendar_detection_count(day: date) -> int:
     first_mjd = (day - MJD_EPOCH).days
     last_mjd = (day + timedelta(days=1) - MJD_EPOCH).days
     rows = await adss_rows(f"""
-        SELECT COUNT(dia_source.midpoint_mjd_tai) AS detections
+        SELECT midpoint_mjd_tai
         FROM arandu.dia_source
         WHERE midpoint_mjd_tai >= {first_mjd}
           AND midpoint_mjd_tai < {last_mjd}
     """)
-    return int(rows[0]["detections"]) if rows else 0
+    return len(rows)
 
 
 async def run_calendar_refresh_loop() -> None:
@@ -263,7 +316,13 @@ async def calendar(start: date = Query(...), end: date = Query(...)):
     if end <= start or end - start > timedelta(days=370):
         raise HTTPException(status_code=422, detail="Choose a range from one to 370 days.")
     requested_days = [start + timedelta(days=offset) for offset in range((end - start).days)]
-    pending = bool(calendar_jobs) and any(day.isoformat() not in calendar_cache for day in requested_days)
+    missing = any(day.isoformat() not in calendar_cache for day in requested_days)
+    if missing:
+        # A browser can arrive before the lifespan task gets its first turn.
+        # Start the requested range here so it cannot be mistaken for a
+        # completed range and rendered as a page of zeroes.
+        asyncio.create_task(refresh_calendar_range(start, end))
+    pending = missing
     today = datetime.now(timezone.utc).date()
     days = [calendar_cache.get(day.isoformat(), {"value": {"day": day.isoformat(), "detections": 0}})["value"] for day in requested_days]
 
@@ -377,8 +436,9 @@ async def object_detail(object_id: int):
         raise HTTPException(status_code=404, detail="Object not found.")
     source_rows = await adss_rows(f"""
         SELECT TOP 10000 s.dia_source_id, s.midpoint_mjd_tai, s.ra, s.dec, s.band,
-               s.psf_flux, s.psf_flux_err, s.snr, s.reliability
-        FROM arandu.dia_source s
+               s.psf_flux, s.psf_flux_err, s.snr, s.reliability,
+               a.cutout_science, a.cutout_template, a.cutout_difference
+        FROM arandu.dia_source s LEFT JOIN arandu.alert a ON a.dia_source_id = s.dia_source_id
         WHERE s.dia_object_id = {object_id} ORDER BY s.midpoint_mjd_tai
     """)
     enrichment_rows = await adss_rows(f"""

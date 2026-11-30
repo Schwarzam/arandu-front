@@ -42,12 +42,6 @@ polygon_objects = client.polygon_search(
 
 ## Custom and flux filters
 
-Every selection helper accepts `filters`: a scalar is equality, a list is
-`IN`, and an `(operator, value)` tuple is a comparison. `min_flux` and
-`max_flux` use `psf_flux` by default; set `flux_column` to another source
-flux field such as `ap_flux`, `trail_flux`, `science_flux`, `template_flux`,
-or `dipole_mean_flux`.
-
 ```python
 bright_sources = client.cone_search(
     "arandu.dia_source",

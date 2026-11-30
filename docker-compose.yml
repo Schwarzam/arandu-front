@@ -10,6 +10,8 @@ services:
       # JSONL samples written by the Arandu monitor. Override this path when
       # using a differently named mount in another deployment.
       MONITOR_HISTORY_PATH: ${MONITOR_HISTORY_PATH:-/monitor-data/monitor-history.jsonl}
+      CUTOUTS_DIR: ${CUTOUTS_DIR:-/cutout-data}
+      ENRICHER_PLUGINS: ${ENRICHER_PLUGINS:-arandu.enrichers.detection_quality}
       # Nginx gives production a same-origin API. This is only relevant when
       # connecting directly to the API in development.
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
@@ -19,6 +21,7 @@ services:
       # Read docs from the checkout so edits are immediately reflected by the API.
       - ./docs:/app/docs:ro
       - /home/schwarz/arandu/data/monitor-history.jsonl:/monitor-data/monitor-history.jsonl:ro
+      - ${CUTOUTS_HOST_DIR:-/mnt/data/arandu/cutouts}:/cutout-data:ro
 
   nginx:
     build: ./frontend
@@ -28,6 +31,6 @@ services:
     ports:
       - "5001:80"
     volumes:
-      # Cutout PNGs are produced outside this checkout.  Mount them read-only
-      # so Nginx can serve them without sending each image through the API.
-      - /home/astrodados4/arandu/data/cutouts:/usr/share/nginx/cutouts:ro
+      # FITS cutouts are produced outside this checkout. Mount them read-only
+      # so Nginx can serve them directly when needed.
+      - ${CUTOUTS_HOST_DIR:-/mnt/data/arandu/cutouts}:/usr/share/nginx/cutouts:ro
