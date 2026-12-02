@@ -86,7 +86,15 @@ async def adss_rows(query: str) -> list[dict[str, Any]]:
                 data={"query": query, "mode": "astroql"},
             )
         result.raise_for_status()
-        return pq.read_table(BytesIO(result.content)).to_pylist()
+        rows = pq.read_table(BytesIO(result.content)).to_pylist()
+        # JavaScript numbers cannot represent the full range of PostgreSQL
+        # bigint values.  Keep database identifiers as decimal strings at the
+        # API boundary so the browser never rounds them.
+        for row in rows:
+            for key, value in tuple(row.items()):
+                if value is not None and key.endswith("_id"):
+                    row[key] = str(value)
+        return rows
     except HTTPException:
         raise
     except Exception as exc:
@@ -469,7 +477,7 @@ async def object_detail(object_id: int):
         raise HTTPException(status_code=404, detail="Object not found.")
     source_rows = await adss_rows(f"""
         SELECT TOP 10000 s.dia_source_id, s.midpoint_mjd_tai, s.ra, s.dec, s.band,
-               s.psf_flux, s.psf_flux_err, s.snr, s.reliability,
+               s.psf_flux, s.psf_flux_err, s.snr, s.reliability, a.ingested_at AS published_at,
                a.cutout_science, a.cutout_template, a.cutout_difference
         FROM arandu.dia_source s LEFT JOIN arandu.alert a ON a.dia_source_id = s.dia_source_id
         WHERE s.dia_object_id = {object_id} ORDER BY s.midpoint_mjd_tai
