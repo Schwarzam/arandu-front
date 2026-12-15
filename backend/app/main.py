@@ -16,11 +16,15 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from astropy.io import fits
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
 
 ADSS_BASE_URL = os.getenv("ADSS_BASE_URL", "https://ai-scope.cbpf.br").rstrip("/")
+ADSS_SERVICE_TOKEN = os.getenv("ADSS_SERVICE_TOKEN")
+ADSS_SERVICE_USERNAME = os.getenv("ADSS_SERVICE_USERNAME")
+ADSS_SERVICE_PASSWORD = os.getenv("ADSS_SERVICE_PASSWORD")
 ORIGINS = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if x.strip()]
 DOCS_DIR = Path(os.getenv("DOCS_DIR", "docs")).resolve()
 CALENDAR_CACHE_LOOKBACK_DAYS = int(os.getenv("CALENDAR_CACHE_LOOKBACK_DAYS", "370"))
@@ -28,7 +32,7 @@ CALENDAR_CACHE_LOOKBACK_DAYS = int(os.getenv("CALENDAR_CACHE_LOOKBACK_DAYS", "37
 # overrides this with its read-only /monitor-data bind mount.
 MONITOR_HISTORY_PATH = Path(os.getenv("MONITOR_HISTORY_PATH", "/home/schwarz/arandu/data/monitor-history.jsonl"))
 MONITOR_HISTORY_MAX_SAMPLES = max(1, int(os.getenv("MONITOR_HISTORY_MAX_SAMPLES", "1440")))
-CUTOUTS_DIR = Path(os.getenv("CUTOUTS_DIR", "/mnt/data/arandu/cutouts")).resolve()
+CUTOUTS_DIR = Path(os.getenv("CUTOUTS_DIR", "/mnt/data/ncutouts")).resolve()
 FAST_ENRICHER_CONFIG = os.getenv("ENRICHER_PLUGINS", "arandu.enrichers.detection_quality")
 SLOW_ENRICHER_CONFIG = os.getenv(
     "SLOW_ENRICHMENT_TARGETS",
@@ -42,6 +46,7 @@ calendar_jobs: set[tuple[str, str]] = set()
 calendar_runner_task: asyncio.Task[None] | None = None
 MJD_EPOCH = date(1858, 11, 17)
 logger = logging.getLogger(__name__)
+adss_token = ADSS_SERVICE_TOKEN
 
 
 @contextlib.asynccontextmanager
@@ -70,6 +75,7 @@ class ConeSearch(BaseModel):
     dec: float = Field(ge=-90, le=90)
     radius_arcsec: float = Field(gt=0, le=7200)
     limit: int = Field(default=100, ge=1, le=500)
+    min_points: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class DiscoverySearch(BaseModel):
@@ -77,14 +83,41 @@ class DiscoverySearch(BaseModel):
     limit: int = Field(default=100, ge=1, le=500)
 
 
+async def adss_bearer_token(client: httpx.AsyncClient, *, force_refresh: bool = False) -> str | None:
+    """Return the configured ADSS token, logging in once when credentials are set."""
+    global adss_token
+    if adss_token and not force_refresh:
+        return adss_token
+    if not ADSS_SERVICE_USERNAME or not ADSS_SERVICE_PASSWORD:
+        return None
+    response = await client.post(
+        f"{ADSS_BASE_URL}/adss/v1/auth/login",
+        data={"username": ADSS_SERVICE_USERNAME, "password": ADSS_SERVICE_PASSWORD},
+    )
+    if response.status_code >= 400:
+        logger.error("ADSS login failed with status %s", response.status_code)
+        raise HTTPException(status_code=502, detail="ADSS authentication failed.")
+    adss_token = response.json().get("access_token")
+    if not adss_token:
+        logger.error("ADSS login response did not contain an access token")
+        raise HTTPException(status_code=502, detail="ADSS authentication failed.")
+    return adss_token
+
+
 async def adss_rows(query: str) -> list[dict[str, Any]]:
     """Run an allow-listed public portal query through ADSS."""
     try:
         async with httpx.AsyncClient(timeout=45) as client:
-            result = await client.post(
-                f"{ADSS_BASE_URL}/adss/sync",
-                data={"query": query, "mode": "astroql"},
-            )
+            token = await adss_bearer_token(client)
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            result = await client.post(f"{ADSS_BASE_URL}/adss/sync", headers=headers, data={"query": query, "mode": "astroql"})
+            if result.status_code == 401 and (ADSS_SERVICE_USERNAME and ADSS_SERVICE_PASSWORD):
+                token = await adss_bearer_token(client, force_refresh=True)
+                result = await client.post(
+                    f"{ADSS_BASE_URL}/adss/sync",
+                    headers={"Authorization": f"Bearer {token}"},
+                    data={"query": query, "mode": "astroql"},
+                )
         result.raise_for_status()
         rows = pq.read_table(BytesIO(result.content)).to_pylist()
         # JavaScript numbers cannot represent the full range of PostgreSQL
@@ -100,6 +133,7 @@ async def adss_rows(query: str) -> list[dict[str, Any]]:
     except Exception as exc:
         # ADSS may return a query error, a transient error, or malformed data.
         # Keep the server response private while giving the UI an actionable status.
+        logger.exception("ADSS query failed")
         raise HTTPException(status_code=502, detail="ADSS could not complete the data query.") from exc
 
 
@@ -123,6 +157,19 @@ def monitor_is_fresh(snapshot: dict[str, Any]) -> bool:
         return datetime.now(timezone.utc) - timestamp <= timedelta(minutes=3)
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def date_to_mjd(value: date) -> float:
+    """Convert a UTC calendar date to the corresponding MJD boundary."""
+    return (value - MJD_EPOCH).days
+
+
+def mjd_to_date(value: Any) -> date | None:
+    """Convert an MJD value to its UTC calendar date."""
+    try:
+        return MJD_EPOCH + timedelta(days=float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def configured_enrichers() -> dict[str, dict[str, str]]:
@@ -249,40 +296,62 @@ def documentation_asset(asset_path: str):
 @app.get("/api/cutouts/{dia_source_id}/{kind}.fits")
 def cutout(dia_source_id: int, kind: str):
     """Serve a cutout through the API in both Vite and production deployments."""
-    if kind not in {"science", "template", "difference"}:
+    # RAPID calls this image ``reference``; older loader output used
+    # ``template``. Accept both names and support either on disk.
+    if kind not in {"science", "template", "reference", "difference"}:
         raise HTTPException(status_code=404, detail="Cutout not found.")
-    file = (CUTOUTS_DIR / str(dia_source_id) / f"{kind}.fits").resolve()
+    names = [kind]
+    if kind in {"template", "reference"}:
+        names = ["reference", "template"]
+    file = next(
+        (
+            candidate
+            for name in names
+            if (candidate := (CUTOUTS_DIR / str(dia_source_id) / f"{name}.fits").resolve()).is_file()
+        ),
+        None,
+    )
+    if file is None:
+        raise HTTPException(status_code=404, detail="Cutout not found.")
     if not file.is_relative_to(CUTOUTS_DIR) or not file.is_file():
         raise HTTPException(status_code=404, detail="Cutout not found.")
-    return FileResponse(file, media_type="application/fits", headers={"Cache-Control": "no-store, max-age=0"})
+    # Rally cutouts are often FITS tile-compressed binary-table HDUs. Convert
+    # those to a plain image HDU because the browser renderer intentionally
+    # supports the standard image form only.
+    try:
+        with fits.open(file, memmap=False) as hdul:
+            image = next((hdu.data for hdu in hdul if getattr(hdu, "data", None) is not None and getattr(hdu.data, "ndim", 0) >= 2), None)
+            if image is None:
+                raise ValueError("FITS file has no image data")
+            output = BytesIO()
+            fits.PrimaryHDU(data=np.asarray(image)).writeto(output)
+            return Response(output.getvalue(), media_type="application/fits", headers={"Cache-Control": "no-store, max-age=0"})
+    except (OSError, ValueError) as exc:
+        logger.exception("Could not decode FITS cutout %s", file)
+        raise HTTPException(status_code=422, detail="Cutout could not be decoded.") from exc
 
 
 async def refresh_calendar_range(start: date, end: date) -> None:
-    """Populate daily totals from the broker's alert ingestion timestamp."""
+    """Populate daily totals from each alert's observation midpoint."""
     job = (start.isoformat(), end.isoformat())
     if job in calendar_jobs:
         return
     calendar_jobs.add(job)
     try:
         computed_on = datetime.now(timezone.utc).date().isoformat()
-        start_timestamp = datetime.combine(start, datetime.min.time(), timezone.utc).isoformat()
-        end_timestamp = datetime.combine(end, datetime.min.time(), timezone.utc).isoformat()
         rows = await adss_rows(f"""
-            SELECT DATE_TRUNC('day', ingested_at) AS day, COUNT(*) AS detections
-            FROM arandu.alert
-            WHERE ingested_at >= '{start_timestamp}'
-              AND ingested_at < '{end_timestamp}'
-            GROUP BY DATE_TRUNC('day', ingested_at)
+            SELECT s.midpoint_mjd
+            FROM arandu.alert AS a
+            JOIN arandu.dia_source AS s ON s.dia_source_id = a.dia_source_id
+            WHERE s.midpoint_mjd >= {date_to_mjd(start)}
+              AND s.midpoint_mjd < {date_to_mjd(end)}
         """)
         counts = {start + timedelta(days=offset): 0 for offset in range((end - start).days)}
+        # Count locally because the date is stored as MJD in the updated schema.
         for row in rows:
-            value = row.get("day")
-            if isinstance(value, datetime):
-                day = value.astimezone(timezone.utc).date() if value.tzinfo else value.date()
-            else:
-                day = datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+            day = mjd_to_date(row.get("midpoint_mjd"))
             if day in counts:
-                counts[day] = int(row.get("detections") or 0)
+                counts[day] += 1
         for day, count in counts.items():
             key = day.isoformat()
             calendar_cache[key] = {
@@ -297,16 +366,15 @@ async def refresh_calendar_range(start: date, end: date) -> None:
 
 
 async def calendar_detection_count(day: date) -> int:
-    """Return the number of alerts ingested during one UTC calendar day."""
-    start_timestamp = datetime.combine(day, datetime.min.time(), timezone.utc).isoformat()
-    end_timestamp = datetime.combine(day + timedelta(days=1), datetime.min.time(), timezone.utc).isoformat()
+    """Return the number of alerts observed during one UTC calendar day."""
     rows = await adss_rows(f"""
-        SELECT COUNT(*) AS detections
-        FROM arandu.alert
-        WHERE ingested_at >= '{start_timestamp}'
-          AND ingested_at < '{end_timestamp}'
+        SELECT s.midpoint_mjd
+        FROM arandu.alert AS a
+        JOIN arandu.dia_source AS s ON s.dia_source_id = a.dia_source_id
+        WHERE s.midpoint_mjd >= {date_to_mjd(day)}
+          AND s.midpoint_mjd < {date_to_mjd(day + timedelta(days=1))}
     """)
-    return int(rows[0].get("detections") or 0) if rows else 0
+    return len(rows)
 
 
 async def run_calendar_refresh_loop() -> None:
@@ -357,11 +425,16 @@ async def calendar(start: date = Query(...), end: date = Query(...)):
 @app.post("/api/search/cone")
 async def cone_search(payload: ConeSearch):
     radius_deg = payload.radius_arcsec / 3600.0
+    source_count = "(SELECT COUNT(*) FROM arandu.dia_source AS sc WHERE sc.dia_object_id = o.dia_object_id)"
+    points_filter = f"AND {source_count} > {payload.min_points}" if payload.min_points is not None else ""
     result = await adss_rows(f"""
-        SELECT TOP {payload.limit} o.dia_object_id, o.ra, o.dec, o.n_dia_sources,
-               o.first_dia_source_mjd_tai, o.last_dia_source_mjd_tai
+        SELECT TOP {payload.limit} o.dia_object_id, o.ra, o.dec,
+               {source_count} AS n_dia_sources,
+               o.first_dia_source_mjd AS first_dia_source_mjd_tai,
+               o.last_dia_source_mjd AS last_dia_source_mjd_tai
         FROM arandu.dia_object AS o
         WHERE cone(o.ra, o.dec, {payload.ra}, {payload.dec}, {radius_deg})
+          {points_filter}
     """)
     # AstroQL's cone predicate stays index-friendly.  Compute display-only
     # angular separations locally so this works across ADSS deployments.
@@ -372,7 +445,10 @@ async def cone_search(payload: ConeSearch):
         item["separation_arcsec"] = float(np.rad2deg(np.arccos(np.clip(cosine, -1, 1))) * 3600)
     result = await enrich_search_objects(result)
     result.sort(key=lambda item: item["separation_arcsec"])
-    return {"objects": result}
+    response: dict[str, Any] = {"objects": result}
+    if payload.min_points is not None:
+        response["description"] = f"Cone search with more than {payload.min_points} points"
+    return response
 
 
 def object_ids_from_rows(rows: list[dict[str, Any]]) -> list[int]:
@@ -391,8 +467,11 @@ async def objects_by_ids(object_ids: list[int]) -> list[dict[str, Any]]:
         return []
     identifiers = ", ".join(str(item) for item in object_ids)
     rows = await adss_rows(f"""
-        SELECT dia_object_id, ra, dec, n_dia_sources, first_dia_source_mjd_tai, last_dia_source_mjd_tai
-        FROM arandu.dia_object WHERE dia_object_id IN ({identifiers})
+        SELECT o.dia_object_id, o.ra, o.dec,
+               (SELECT COUNT(*) FROM arandu.dia_source AS sc WHERE sc.dia_object_id = o.dia_object_id) AS n_dia_sources,
+               first_dia_source_mjd AS first_dia_source_mjd_tai,
+               last_dia_source_mjd AS last_dia_source_mjd_tai
+        FROM arandu.dia_object AS o WHERE o.dia_object_id IN ({identifiers})
     """)
     by_id = {int(row["dia_object_id"]): row for row in rows}
     return await enrich_search_objects([by_id[item] for item in object_ids if item in by_id])
@@ -405,7 +484,8 @@ async def enrich_search_objects(objects: list[dict[str, Any]]) -> list[dict[str,
         return objects
     identifiers = ", ".join(str(item) for item in object_ids)
     alert_rows = await adss_rows(f"""
-        SELECT s.dia_object_id, s.dia_source_id, s.midpoint_mjd_tai, a.ingested_at
+        SELECT s.dia_object_id, s.dia_source_id,
+               s.midpoint_mjd AS midpoint_mjd_tai, a.ingested_at
         FROM arandu.dia_source AS s
         JOIN arandu.alert AS a ON a.dia_source_id = s.dia_source_id
         WHERE s.dia_object_id IN ({identifiers}) AND a.ingested_at IS NOT NULL
@@ -429,19 +509,41 @@ async def enrich_search_objects(objects: list[dict[str, Any]]) -> list[dict[str,
 async def discovery_search(payload: DiscoverySearch):
     """Search objects through a concise, allow-listed discovery language."""
     query = payload.query.strip()
-    cone_match = re.fullmatch(r"(?:cone:\s*)?([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*/\s*(\d+(?:\.\d+)?))?", query, flags=re.IGNORECASE)
+    point_pattern = re.compile(r"\b(?:points|min_points)\s*:\s*(\d+)\b", flags=re.IGNORECASE)
+    point_matches = list(point_pattern.finditer(query))
+    min_points = None
+    cone_query = query
+    if point_matches:
+        if len(point_matches) > 1:
+            raise HTTPException(status_code=422, detail="Use the points filter at most once.")
+        min_points = int(point_matches[0].group(1))
+        cone_query = point_pattern.sub("", query).strip()
+    # The optional /3600 suffix is accepted for old saved examples, but the
+    # radius value itself is already interpreted as arcseconds.
+    cone_match = re.fullmatch(r"(?:cone:\s*)?([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*/\s*3600)?", cone_query, flags=re.IGNORECASE)
     if cone_match:
-        ra, dec, radius, divisor = (float(value) if value is not None else None for value in cone_match.groups())
-        radius_arcsec = radius / (divisor or 1)
+        ra, dec, radius_arcsec = (float(value) for value in cone_match.groups())
         if not 0 <= ra < 360 or not -90 <= dec <= 90 or not 0 < radius_arcsec <= 7200:
             raise HTTPException(status_code=422, detail="Use RA 0–360, Dec −90–90, and a radius up to 7200 arcsec.")
-        return await cone_search(ConeSearch(ra=ra, dec=dec, radius_arcsec=radius_arcsec, limit=payload.limit))
+        return await cone_search(ConeSearch(ra=ra, dec=dec, radius_arcsec=radius_arcsec, limit=payload.limit, min_points=min_points))
+    if point_matches:
+        raise HTTPException(status_code=422, detail="Use points:N with a cone search, for example 0.1 0.1 10 points:20.")
 
-    directive_pattern = re.compile(r"(classification|last)\s*:\s*([A-Za-z0-9_.-]+)", flags=re.IGNORECASE)
+    directive_pattern = re.compile(r"(classification|last|id)\s*:\s*([A-Za-z0-9_.-]+)", flags=re.IGNORECASE)
     directives = {match.group(1).lower(): match.group(2) for match in directive_pattern.finditer(query)}
     if directives and not directive_pattern.sub("", query).strip():
         if len(directives) != len(list(directive_pattern.finditer(query))):
             raise HTTPException(status_code=422, detail="Use each search filter at most once.")
+        object_id = directives.get("id")
+        if object_id is not None:
+            if len(directives) != 1:
+                raise HTTPException(status_code=422, detail="Use id: by itself for an exact object lookup.")
+            if not object_id.isdecimal() or int(object_id) < 1:
+                raise HTTPException(status_code=422, detail="The number after id: must be a positive integer.")
+            return {
+                "objects": await objects_by_ids([int(object_id)]),
+                "description": f"Object ID {object_id}",
+            }
         last_value = directives.get("last")
         if last_value is not None and not last_value.isdecimal():
             raise HTTPException(status_code=422, detail="The number after last: must be an integer.")
@@ -452,13 +554,13 @@ async def discovery_search(payload: DiscoverySearch):
         if not classification:
             rows = await adss_rows(f"""
                 SELECT TOP {count} dia_object_id FROM arandu.dia_source
-                ORDER BY midpoint_mjd_tai DESC
+                ORDER BY midpoint_mjd DESC
             """)
             return {"objects": await objects_by_ids(object_ids_from_rows(rows)), "description": f"Newest {count} detections"}
         rows = await adss_rows(f"""
             SELECT TOP {count * 40} s.dia_object_id, e.value
             FROM arandu.enrichment e JOIN arandu.dia_source s USING (dia_source_id)
-            ORDER BY s.midpoint_mjd_tai DESC
+            ORDER BY s.midpoint_mjd DESC
         """)
         matched_rows = [row for row in rows if enrichment_label(row.get("value")) == classification]
         description = f"Objects classified as {classification}"
@@ -467,7 +569,7 @@ async def discovery_search(payload: DiscoverySearch):
         result_rows = matched_rows[:count] if "last" in directives else matched_rows
         return {"objects": await objects_by_ids(object_ids_from_rows(result_rows)[:payload.limit]), "description": description}
 
-    raise HTTPException(status_code=422, detail="Try a cone such as 0.1 0.1 10/3600, classification:<label>, or last:<count>.")
+    raise HTTPException(status_code=422, detail="Try id:<object-id>, a cone such as 0.1 0.1 10, classification:<label>, or last:<count>.")
 
 
 @app.get("/api/objects/{object_id}")
@@ -476,11 +578,11 @@ async def object_detail(object_id: int):
     if not object_rows:
         raise HTTPException(status_code=404, detail="Object not found.")
     source_rows = await adss_rows(f"""
-        SELECT TOP 10000 s.dia_source_id, s.midpoint_mjd_tai, s.ra, s.dec, s.band,
+        SELECT TOP 10000 s.dia_source_id, s.midpoint_mjd AS midpoint_mjd_tai, s.ra, s.dec, s.band,
                s.psf_flux, s.psf_flux_err, s.snr, s.reliability, a.ingested_at AS published_at,
-               a.cutout_science, a.cutout_template, a.cutout_difference
+               a.cutout_science, a.cutout_reference AS cutout_template, a.cutout_difference
         FROM arandu.dia_source s LEFT JOIN arandu.alert a ON a.dia_source_id = s.dia_source_id
-        WHERE s.dia_object_id = {object_id} ORDER BY s.midpoint_mjd_tai
+        WHERE s.dia_object_id = {object_id} ORDER BY s.midpoint_mjd
     """)
     enrichment_rows = await adss_rows(f"""
         SELECT e.enrichment_id, e.dia_source_id, e.enricher_name, e.version,

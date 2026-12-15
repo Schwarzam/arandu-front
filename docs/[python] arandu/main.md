@@ -110,7 +110,7 @@ searches, the client uses the equivalent q3c spatial predicate automatically.
 ## Light curves
 
 Fetch the complete source history for an object with `limit=None`; the
-`dia_source` fields `midpoint_mjd_tai`, `psf_flux`, and `psf_flux_err` make a
+`dia_source` fields `midpoint_mjd`, `psf_flux`, and `psf_flux_err` make a
 basic band-separated light curve:
 
 ```python
@@ -119,9 +119,9 @@ import matplotlib.pyplot as plt
 object_id = int(sources["dia_object_id"].dropna().iloc[0])
 object_sources = client.sources(object_id, limit=None)
 for band, points in object_sources.groupby("band"):
-    points = points.sort_values("midpoint_mjd_tai")
+    points = points.sort_values("midpoint_mjd")
     plt.errorbar(
-        points["midpoint_mjd_tai"], points["psf_flux"],
+        points["midpoint_mjd"], points["psf_flux"],
         yerr=points["psf_flux_err"], fmt="o", capsize=2, label=band,
     )
 plt.xlabel("MJD TAI")

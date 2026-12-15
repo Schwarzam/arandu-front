@@ -21,7 +21,7 @@ services:
       # Read docs from the checkout so edits are immediately reflected by the API.
       - ./docs:/app/docs:ro
       - /home/schwarz/arandu/data/monitor-history.jsonl:/monitor-data/monitor-history.jsonl:ro
-      - ${CUTOUTS_HOST_DIR:-/mnt/data/arandu/cutouts}:/cutout-data:ro
+      - ${CUTOUTS_HOST_DIR:-/mnt/data/ncutouts}:/cutout-data:ro
 
   nginx:
     build: ./frontend
@@ -33,4 +33,4 @@ services:
     volumes:
       # FITS cutouts are produced outside this checkout. Mount them read-only
       # so Nginx can serve them directly when needed.
-      - ${CUTOUTS_HOST_DIR:-/mnt/data/arandu/cutouts}:/usr/share/nginx/cutouts:ro
+      - ${CUTOUTS_HOST_DIR:-/mnt/data/ncutouts}:/usr/share/nginx/cutouts:ro
