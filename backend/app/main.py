@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
@@ -14,6 +15,7 @@ from typing import Any
 import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from astropy.io import fits
@@ -22,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .discovery import QueryError, parse_discovery
 from .names import alert_name_condition, alert_targets, clean_name, names_at, nearest_by_name, resolve_outside
+from .status import build_status
 
 ADSS_BASE_URL = os.getenv("ADSS_BASE_URL", "https://ai-scope.cbpf.br").rstrip("/")
 ADSS_SERVICE_TOKEN = os.getenv("ADSS_SERVICE_TOKEN")
@@ -51,6 +54,12 @@ NAME_RADIUS_ARCSEC = 10
 logger = logging.getLogger(__name__)
 adss_token = ADSS_SERVICE_TOKEN
 adss_login_rejected = False
+status_probe_lock = asyncio.Lock()
+status_probe_result: dict[str, Any] | None = None
+status_probe_at = 0.0
+status_totals: dict[str, int] = {}
+status_totals_at = float("-inf")
+status_totals_task: asyncio.Task[None] | None = None
 
 
 @contextlib.asynccontextmanager
@@ -155,23 +164,6 @@ def health():
     return {"status": "ok"}
 
 
-def monitor_ok(snapshot: dict[str, Any]) -> bool:
-    """Return whether every primary dependency reported healthy in a sample."""
-    return all(
-        snapshot.get(name, {}).get("exists") is True if name == "cutouts"
-        else snapshot.get(name, {}).get("ok") is True
-        for name in ("raw_stream", "ingest_stream", "postgres", "cutouts")
-    )
-
-
-def monitor_is_fresh(snapshot: dict[str, Any]) -> bool:
-    try:
-        timestamp = datetime.fromisoformat(snapshot["timestamp"].replace("Z", "+00:00"))
-        return datetime.now(timezone.utc) - timestamp <= timedelta(minutes=3)
-    except (KeyError, TypeError, ValueError):
-        return False
-
-
 def date_to_mjd(value: date) -> float:
     """Convert a UTC calendar date to the corresponding MJD boundary."""
     return (value - MJD_EPOCH).days
@@ -206,14 +198,22 @@ def configured_enrichers() -> dict[str, dict[str, str]]:
     return configured
 
 
-def enrich_status(snapshot: dict[str, Any]) -> dict[str, Any]:
-    metrics = dict(snapshot.get("metrics") or {})
-    plugins = dict(metrics.get("enricher_plugins") or {})
-    configured = configured_enrichers()
-    for name, details in configured.items():
-        plugins.setdefault(name, {**details, "status": "configured"})
-    metrics["enricher_plugins"] = plugins
-    return metrics
+def enricher_report(snapshot: dict[str, Any], has_results: bool) -> list[dict[str, Any]]:
+    """List configured enrichers with the activity they reported, if any."""
+    reported = dict((snapshot.get("metrics") or {}).get("enricher_plugins") or {})
+    report = []
+    for name, details in {**configured_enrichers(), **reported}.items():
+        metrics = reported.get(name) or {}
+        report.append({
+            "name": name,
+            "phase": metrics.get("phase") or details.get("phase"),
+            "version": metrics.get("version"),
+            "messages": metrics.get("messages"),
+            "last_elapsed_ms": metrics.get("last_elapsed_ms"),
+            "reporting": bool(metrics),
+            "has_results": has_results,
+        })
+    return report
 
 
 def read_monitor_history() -> list[dict[str, Any]]:
@@ -239,39 +239,70 @@ def read_monitor_history() -> list[dict[str, Any]]:
     return samples
 
 
-@app.get("/api/status")
-def monitor_status():
-    samples = read_monitor_history()
-    if not samples:
-        raise HTTPException(status_code=503, detail="Monitor history does not contain any valid samples yet.")
+def count_images(alert_ids: list[int]) -> int:
+    return sum((CUTOUTS_DIR / str(alert_id) / "difference.fits").is_file() for alert_id in alert_ids)
 
-    latest = dict(samples[-1])
-    latest["metrics"] = enrich_status(latest)
-    history = [
-        {
-            "timestamp": sample["timestamp"],
-            "services": {
-                "alerts": sample.get("raw_stream", {}).get("ok") is True,
-                "processing": sample.get("ingest_stream", {}).get("ok") is True,
-                "catalog": sample.get("postgres", {}).get("ok") is True,
-                "cutouts": sample.get("cutouts", {}).get("exists") is True,
-                "delivery": sample.get("delivery_stream", {}).get("ok") is True,
-            },
-            "queue": {
-                "alerts": sample.get("raw_stream", {}).get("length", 0),
-                "processing": sample.get("ingest_stream", {}).get("length", 0),
-                "delivery": sample.get("delivery_stream", {}).get("length", 0),
-            },
-        }
-        for sample in samples
-    ]
-    return JSONResponse(content={
-        "latest": latest,
-        "history": history,
-        "sample_count": len(samples),
-        "all_services_healthy": monitor_ok(latest) and monitor_is_fresh(latest),
-        "monitor_stale": not monitor_is_fresh(latest),
-    }, headers={"Cache-Control": "no-store, max-age=0"})
+
+async def refresh_totals() -> None:
+    """Count whole tables rarely: each count takes several seconds."""
+    try:
+        objects = await adss_rows("SELECT COUNT(*) AS n FROM arandu.dia_object")
+        alerts = await adss_rows("SELECT COUNT(*) AS n FROM arandu.alert")
+        status_totals.update(objects=int(objects[0]["n"]), alerts=int(alerts[0]["n"]))
+    except (HTTPException, IndexError, KeyError, TypeError, ValueError):
+        logger.warning("Could not refresh the catalogue totals")
+
+
+async def run_status_probe() -> dict[str, Any]:
+    """Check what visitors depend on: the catalogue and the newest alert images."""
+    global status_totals_at, status_totals_task
+    activity: dict[str, Any] = {"last_published": None, "last_observed_mjd": None, **status_totals}
+    try:
+        published, observed, enriched = await asyncio.wait_for(asyncio.gather(
+            adss_rows("SELECT TOP 20 a.dia_source_id AS source, a.ingested_at FROM arandu.alert AS a ORDER BY a.ingested_at DESC"),
+            adss_rows("SELECT TOP 20 s.dia_source_id AS source, s.midpoint_mjd FROM arandu.dia_source AS s ORDER BY s.midpoint_mjd DESC"),
+            adss_rows("SELECT TOP 1 e.enrichment_id FROM arandu.enrichment AS e"),
+        ), 20)
+    except (HTTPException, TimeoutError):
+        return {"catalogue": False, "images_checked": 0, "images_found": 0, "has_enrichments": False, "activity": activity}
+    if published:
+        activity["last_published"] = published[0]["ingested_at"]
+    if observed:
+        activity["last_observed_mjd"] = observed[0]["midpoint_mjd"]
+    alert_ids = list({int(row["source"]) for row in [*published, *observed]})
+    try:
+        found = await asyncio.wait_for(asyncio.to_thread(count_images, alert_ids), 10)
+    except (OSError, TimeoutError):
+        alert_ids, found = [], 0
+    if time.monotonic() - status_totals_at > 3600:
+        status_totals_at = time.monotonic()
+        status_totals_task = asyncio.create_task(refresh_totals())
+    return {"catalogue": True, "images_checked": len(alert_ids), "images_found": found, "has_enrichments": bool(enriched), "activity": activity}
+
+
+async def status_probe() -> dict[str, Any]:
+    """Share one probe a minute between all visitors."""
+    global status_probe_result, status_probe_at
+    async with status_probe_lock:
+        if status_probe_result is None or time.monotonic() - status_probe_at > 60:
+            status_probe_result = await run_status_probe()
+            status_probe_at = time.monotonic()
+    return {**status_probe_result, "activity": {**status_probe_result["activity"], **status_totals}}
+
+
+def monitor_samples() -> list[dict[str, Any]]:
+    try:
+        return read_monitor_history()
+    except HTTPException:
+        # The portal's own checks are still useful without the monitor.
+        return []
+
+
+@app.get("/api/status")
+async def portal_status():
+    samples, probe = await asyncio.gather(asyncio.to_thread(monitor_samples), status_probe())
+    enrichers = enricher_report(samples[-1] if samples else {}, probe["has_enrichments"])
+    return JSONResponse(content=jsonable_encoder(build_status(samples, probe, enrichers, datetime.now(timezone.utc))), headers={"Cache-Control": "no-store, max-age=0"})
 
 
 def documentation_file(relative_path: str) -> Path:

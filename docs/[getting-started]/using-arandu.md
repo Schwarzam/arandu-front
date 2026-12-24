@@ -36,6 +36,6 @@ Every search and object has its own address, so you can copy it from the browser
 ## Other pages
 
 - **Calendar** counts detections for each UTC day. Select a day to search it.
-- **Status** shows whether ingestion, the catalogue, and the images are available.
+- **Status** checks the catalogue and recent images live, and shows the last 24 hours of the alert pipeline.
 
 For more than 100 results, use [Python](../[python]%20arandu/main.md).
