@@ -1,92 +1,18 @@
-import { Children, FormEvent, isValidElement, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import { Bar, Line, Scatter } from 'react-chartjs-2'
 import { BarElement, CategoryScale, Chart as ChartJS, Filler, Legend, LineElement, LinearScale, PointElement, Tooltip } from 'chart.js'
-import { Activity, BookOpen, CalendarDays, ChevronLeft, ChevronRight, Crosshair, Download, Moon, RefreshCw, Search, Share2, Sun, X } from 'lucide-react'
+import { Activity, BookOpen, CalendarDays, ChevronLeft, ChevronRight, Download, House, Moon, RefreshCw, Search, Share2, Sun, X } from 'lucide-react'
+import Home from './home'
+import DiscoverySearch from './search'
+import { weekDays, api, isoDate, monthLabel, firstOfMonth, plusMonths, themeColor, formatNumber, formatPercent, formatDateTime, formatDateTimeUtc, displayDetailValue, coordinateContextUrl, lapaSearchUrl, formatMjdDate, documentSlug, documentUrl, headingText, headingSlug, FitsCutout, type DayTotal, type Document, type SearchObject, type Source, type ObjectDetails, type MonitorStatus } from './shared'
 
 ChartJS.register(BarElement, CategoryScale, Filler, Legend, LineElement, LinearScale, PointElement, Tooltip)
 
 const errorBarsPlugin = { id: 'errorBars', afterDatasetsDraw: (chart: any) => { const { ctx, scales, chartArea } = chart; ctx.save(); ctx.beginPath(); ctx.rect(chartArea.left, chartArea.top, chartArea.right - chartArea.left, chartArea.bottom - chartArea.top); ctx.clip(); ctx.strokeStyle = 'rgba(90, 105, 116, .58)'; ctx.lineWidth = 1; chart.data.datasets.forEach((dataset: any, datasetIndex: number) => { const meta = chart.getDatasetMeta(datasetIndex); meta.data.forEach((element: any, index: number) => { const point = dataset.data[index]; const error = Number(point.error); if (!Number.isFinite(error) || error <= 0) return; const y = Number(point.y), top = scales.y.getPixelForValue(y + error), bottom = scales.y.getPixelForValue(y - error), x = element.x; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.moveTo(x - 3, top); ctx.lineTo(x + 3, top); ctx.moveTo(x - 3, bottom); ctx.lineTo(x + 3, bottom); ctx.stroke(); }) }); ctx.restore() } }
 ChartJS.register(errorBarsPlugin)
-
-type DayTotal = { day: string; detections: number }
-type Document = { path: string; title: string; section: string }
-type SearchObject = { dia_object_id: string; ra: number; dec: number; n_dia_sources?: number; separation_arcsec?: number; last_alert_mjd_tai?: number; last_published_at?: string }
-type Source = { dia_source_id: string; midpoint_mjd_tai: number; band?: string; psf_flux?: number; psf_flux_err?: number; snr?: number; reliability?: number; ra?: number; dec?: number; published_at?: string; cutout_science?: string; cutout_template?: string; cutout_difference?: string }
-type Enrichment = { enrichment_id: string; dia_source_id: string; enricher_name: string; version: string; value?: { label?: string; score?: number; [key: string]: unknown }; additionals?: unknown; enriched_at?: string }
-type ObjectDetails = { object: SearchObject; sources: Source[]; enrichments: Enrichment[] }
-type MonitorStream = { ok: boolean; length: number; entries_added: number }
-type MonitorSnapshot = { timestamp: string; raw_stream: MonitorStream; ingest_stream: MonitorStream; delivery_stream?: MonitorStream; postgres: { ok: boolean; counts: Record<string, number> }; cutouts: { objects: number; exists: boolean }; metrics?: { enricher_plugins?: Record<string, { phase?: string; module?: string; status?: string; version?: string; messages?: number | string; last_elapsed_ms?: number | string }> } }
-type MonitorStatus = { latest: MonitorSnapshot; history: { timestamp: string; services: Record<string, boolean>; queue: { alerts: number; processing: number; delivery?: number } }[]; sample_count: number; all_services_healthy: boolean; monitor_stale?: boolean }
-const weekDays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-const api = async <T,>(url: string, init?: RequestInit): Promise<T> => { const response = await fetch(url, { credentials: 'include', ...init }); if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.detail || `Request failed (${response.status})`) }; return response.status === 204 ? (undefined as T) : response.json() as Promise<T> }
-const isoDate = (value: Date) => value.toISOString().slice(0, 10)
-const monthLabel = (value: Date) => value.toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
-const firstOfMonth = (value: Date) => new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), 1))
-const plusMonths = (value: Date, count: number) => new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth() + count, 1))
-const themeColor = (token: string) => getComputedStyle(document.documentElement).getPropertyValue(token).trim()
-const formatNumber = (value: number | null | undefined) => value === null || value === undefined ? '—' : new Intl.NumberFormat().format(value)
-const formatPercent = (value: number) => new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 }).format(value)
-const formatDuration = (seconds: number) => { const total = Math.max(0, Math.floor(seconds)); const days = Math.floor(total / 86400), hours = Math.floor(total % 86400 / 3600), minutes = Math.floor(total % 3600 / 60); return days ? `${days}d ${hours}h ${minutes}m` : hours ? `${hours}h ${minutes}m` : `${minutes}m` }
-const formatDateTime = (value: string) => new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
-const formatDateTimeUtc = (value: string) => `${new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' })} UTC`
-const displayDetailValue = (value: unknown) => value === null || value === undefined ? '—' : typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : JSON.stringify(value)
-const coordinateContextUrl = (ra: number, dec: number) => `https://ai-scope.cbpf.br/coordinate-context?ra=${encodeURIComponent(String(ra))}&dec=${encodeURIComponent(String(dec))}&radius=1`
-const lapaSearchUrl = (ra: number, dec: number) => `https://lapa.cbpf.br/search?q=1&r=${encodeURIComponent(String(ra))}&d=${encodeURIComponent(String(dec))}&rad=5`
-const formatMjdDate = (value: number) => new Date((value - 40587) * 86_400_000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
-const formatMjdDateTime = (value: number) => `${formatMjdDate(value)} ${new Date((value - 40587) * 86_400_000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC' })} UTC`
-const documentSlug = (path: string) => path.replace(/\.md$/i, '').split('/').map(part => part.replace(/^\[([^\]]+)\]\s*/, '$1 ').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')).join('/')
-const documentUrl = (path: string) => `/docs/${documentSlug(path)}`
-const headingText = (children: ReactNode): string => Children.toArray(children).map(child => typeof child === 'string' || typeof child === 'number' ? String(child) : isValidElement<{ children?: ReactNode }>(child) ? headingText(child.props.children) : '').join('')
-const headingSlug = (children: ReactNode) => headingText(children).trim().toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w\s-]/g, '').replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '')
-
-function renderFits(buffer: ArrayBuffer, canvas: HTMLCanvasElement) {
-  const bytes = new Uint8Array(buffer), decoder = new TextDecoder('ascii')
-  let header = new Map<string, string>(), headerEnd = -1, dataOffset = -1, width = 0, height = 0, bitpix = 0
-  for (let hduOffset = 0; hduOffset + 80 <= bytes.length;) {
-    const current = new Map<string, string>(); let currentHeaderEnd = -1
-    for (let offset = hduOffset; offset + 80 <= bytes.length; offset += 80) {
-      const card = decoder.decode(bytes.subarray(offset, offset + 80)), key = card.slice(0, 8).trim()
-      if (key === 'END') { currentHeaderEnd = offset + 80; break }
-      if (card[8] === '=') current.set(key, card.slice(10).split('/')[0].trim())
-    }
-    if (currentHeaderEnd < 0) break
-    const currentBitpix = Number(current.get('BITPIX')), axes = Number(current.get('NAXIS'))
-    const currentWidth = Number(current.get('NAXIS1')), currentHeight = Number(current.get('NAXIS2'))
-    const extension = current.get('XTENSION') ?? ''
-    const currentDataOffset = Math.ceil(currentHeaderEnd / 2880) * 2880
-    if (axes >= 2 && Number.isInteger(currentWidth) && Number.isInteger(currentHeight) && currentWidth > 0 && currentHeight > 0 && [8, 16, 32, -32, -64].includes(currentBitpix) && (!extension || extension.includes('IMAGE'))) {
-      header = current; headerEnd = currentHeaderEnd; dataOffset = currentDataOffset; width = currentWidth; height = currentHeight; bitpix = currentBitpix; break
-    }
-    const elementCount = axes > 0 ? Array.from({ length: axes }, (_, index) => Number(current.get(`NAXIS${index + 1}`))).reduce((total, size) => total * size, 1) : 0
-    const dataBytes = elementCount * Math.abs(currentBitpix) / 8
-    hduOffset = currentDataOffset + Math.ceil(dataBytes / 2880) * 2880
-  }
-  const bytesPerPixel = Math.abs(bitpix) / 8
-  if (headerEnd < 0 || dataOffset < 0 || dataOffset + width * height * bytesPerPixel > bytes.length) throw new Error('Unsupported FITS image')
-  const scale = Number(header.get('BSCALE') ?? 1), zero = Number(header.get('BZERO') ?? 0), view = new DataView(buffer), values = new Float32Array(width * height)
-  for (let index = 0; index < values.length; index++) {
-    const offset = dataOffset + index * bytesPerPixel
-    const raw = bitpix === 8 ? view.getUint8(offset) : bitpix === 16 ? view.getInt16(offset, false) : bitpix === 32 ? view.getInt32(offset, false) : bitpix === -32 ? view.getFloat32(offset, false) : view.getFloat64(offset, false)
-    values[index] = raw * scale + zero
-  }
-  const finite = Array.from(values).filter(Number.isFinite).sort((a, b) => a - b)
-  if (!finite.length) throw new Error('FITS image has no finite pixels')
-  const lo = finite[Math.floor((finite.length - 1) * .01)], hi = finite[Math.floor((finite.length - 1) * .99)], image = new ImageData(width, height)
-  for (let index = 0; index < values.length; index++) {
-    const intensity = !Number.isFinite(values[index]) || hi <= lo ? 0 : Math.max(0, Math.min(255, Math.round((values[index] - lo) * 255 / (hi - lo))))
-    const pixel = index * 4; image.data[pixel] = intensity; image.data[pixel + 1] = intensity; image.data[pixel + 2] = intensity; image.data[pixel + 3] = 255
-  }
-  canvas.width = width; canvas.height = height; canvas.getContext('2d')?.putImageData(image, 0, 0)
-}
-
-function FitsCutout({ src, alt }: { src: string; alt: string }) {
-  const canvas = useRef<HTMLCanvasElement>(null), [error, setError] = useState(false)
-  useEffect(() => { let cancelled = false; setError(false); fetch(src, { cache: 'no-store' }).then(response => { if (!response.ok) throw new Error('Cutout unavailable'); return response.arrayBuffer() }).then(buffer => { if (!cancelled && canvas.current) renderFits(buffer, canvas.current) }).catch(() => !cancelled && setError(true)); return () => { cancelled = true } }, [src])
-  return error ? <p className="cutout-error">Unavailable</p> : <canvas ref={canvas} role="img" aria-label={alt} />
-}
 
 function SkyPreview({ object }: { object: SearchObject }) {
   const container = useRef<HTMLDivElement>(null), [unavailable, setUnavailable] = useState(false)
@@ -117,6 +43,8 @@ function ObjectDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const dragRef = useRef<{ x: number; y: number; bounds: { xMin: number; xMax: number; yMin: number; yMax: number }; active: boolean } | null>(null)
   const suppressClickRef = useRef(false)
   useEffect(() => { setPlotWindow(null); api<ObjectDetails>(`/api/objects/${id}`).then(result => { setDetail(result); setSourceId(result.sources.at(-1)?.dia_source_id ?? null) }).catch(err => setError(err instanceof Error ? err.message : 'Could not load this object.')) }, [id])
+  useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }; window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey) }, [onClose])
+  useEffect(() => { const previous = document.body.style.overflow; document.body.style.overflow = 'hidden'; return () => { document.body.style.overflow = previous } }, [])
   const points = detail?.sources.filter(item => Number.isFinite(Number(item.psf_flux)) && Number.isFinite(Number(item.midpoint_mjd_tai))) ?? []
   const xValues = points.map(item => Number(item.midpoint_mjd_tai)), yValues = points.map(item => Number(item.psf_flux))
   const rawMinX = Math.min(...xValues), rawMaxX = Math.max(...xValues), rawMinY = Math.min(...yValues), rawMaxY = Math.max(...yValues)
@@ -142,7 +70,7 @@ function ObjectDetail({ id, onClose }: { id: string; onClose: () => void }) {
   return <div className="detail-backdrop" role="dialog" aria-modal="true"><section className="detail-panel">
     <button className="close-button" onClick={onClose} aria-label="Close details"><X /></button>
     {error && <p className="error">{error}</p>}
-    {!detail && !error && <p>Loading object…</p>}
+    {!detail && !error && <div className="detail-loading" role="status"><span className="skeleton" /><span className="skeleton" /><span className="skeleton tall" /><span className="sr-only">Loading object…</span></div>}
     {detail && <>
       <span className="eyebrow">DIA object</span><div className="object-title"><h2>{detail.object.dia_object_id}</h2><div className="object-actions"><button className="share-object" onClick={downloadObject}><Download size={15} /> Download</button><button className="share-object" onClick={shareObject}><Share2 size={15} /> {shareLabel}</button></div></div>
       <p className="muted">RA {Number(detail.object.ra).toFixed(6)}° · Dec {Number(detail.object.dec).toFixed(6)}° · {detail.sources.length} detections</p>
@@ -156,20 +84,6 @@ function ObjectDetail({ id, onClose }: { id: string; onClose: () => void }) {
       {detail.sources.length ? <>{active && <section className="object-visuals"><aside className="sky-preview-card"><span className="eyebrow">Sky position</span><SkyPreview object={detail.object} /></aside><div className="cutouts">{(['science', 'template', 'difference'] as const).map(kind => { const storedUrl = { science: active.cutout_science, template: active.cutout_template, difference: active.cutout_difference }[kind]; return <figure key={kind}><FitsCutout src={storedUrl || `/api/cutouts/${active.dia_source_id}/${kind}.fits`} alt={`${kind} cutout`} /><figcaption>{kind}</figcaption></figure> })}</div></section>}</> : <p className="muted">No cutouts available.</p>}
     </>}
   </section></div>
-}
-
-function DiscoverySearch() {
-  const [query, setQuery] = useState(''), [results, setResults] = useState<SearchObject[]>([]), [description, setDescription] = useState(''), [error, setError] = useState(''), [loading, setLoading] = useState(false), [objectId, setObjectId] = useState<string | null>(null), [suggestionsOpen, setSuggestionsOpen] = useState(false)
-  const suggestions = [{ value: 'id:123456789', title: 'Object ID', detail: 'Find one DIA object exactly' }, { value: '0.12697 0.4635 10 points:20', title: 'Cone + points', detail: 'Objects with more than 20 detections' }, { value: '0.12697 0.4635 10', title: 'Cone search', detail: 'RA · Dec · radius, in arcsec' }, { value: 'classification:candidate_transient', title: 'Classification', detail: 'Objects matching a prediction label' }, { value: 'last:25', title: 'Recent observations', detail: 'The newest 25 detection records' }, { value: 'last:25 classification:candidate_transient', title: 'Combined search', detail: 'Newest observations with a label' }]
-  const matchingSuggestions = suggestions.filter(item => !query || `${item.value} ${item.title} ${item.detail}`.toLowerCase().includes(query.toLowerCase()))
-  async function submit(event: FormEvent) {
-    event.preventDefault(); if (!query.trim()) return; setLoading(true); setError(''); setResults([]); setDescription('')
-    try {
-      const result = await api<{ objects: SearchObject[]; description?: string }>('/api/search/discovery', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, limit: 100 }) })
-      setResults(result.objects); setDescription(result.description ?? '')
-    } catch (err) { setError(err instanceof Error ? err.message : 'Could not complete the search.') } finally { setLoading(false) }
-  }
-  return <section className="page"><div className="page-heading"><div><span className="eyebrow">DIA object catalogue</span><h2>Object discovery</h2><p>Search positions, object IDs, recent detections, and classification results from one place.</p></div></div><form className="discovery-form" onSubmit={submit}><label htmlFor="discovery-query">Search the catalogue</label><div className="discovery-autocomplete"><div className="discovery-input"><Search size={20} /><input id="discovery-query" autoComplete="off" role="combobox" aria-expanded={suggestionsOpen} aria-controls="discovery-suggestions" placeholder="Try id:123456789, 0.1 0.1 10/3600, or last:25" value={query} onFocus={() => setSuggestionsOpen(true)} onBlur={() => setSuggestionsOpen(false)} onChange={e => { setQuery(e.target.value); setSuggestionsOpen(true) }} /><button disabled={loading}>{loading ? 'Searching…' : 'Search'}</button></div>{suggestionsOpen && matchingSuggestions.length > 0 && <div className="discovery-suggestions" id="discovery-suggestions" role="listbox"><p>Suggested searches</p>{matchingSuggestions.map(item => <button type="button" role="option" key={item.value} onMouseDown={event => event.preventDefault()} onClick={() => { setQuery(item.value); setSuggestionsOpen(false) }}><span><b>{item.title}</b><small>{item.detail}</small></span><code>{item.value}</code></button>)}</div>}</div><div className="search-guides"><button type="button" onClick={() => setQuery('id:123456789')}><b>ID</b><span>Find one object exactly</span></button><button type="button" onClick={() => setQuery('0.1 0.1 10/3600')}><b>Cone</b><span>RA Dec radius, in arcsec</span></button><button type="button" onClick={() => setQuery('classification:candidate_transient')}><b>Class</b><span>Find a classification label</span></button><button type="button" onClick={() => setQuery('last:25')}><b>Recent</b><span>Newest detection records</span></button></div></form>{error && <p className="error">{error}</p>}{results.length > 0 && <div className="result-table-wrap"><table><caption>{description || `${results.length} matching objects`} — latest alert and Arandu publication times are included; select an ID for its light curve, enrichments, and cutouts.</caption><thead><tr><th>Object ID</th><th>RA</th><th>Dec</th><th>Separation</th><th>Sources</th><th>Alert time (MJD TAI)</th><th>Published in Arandu (UTC)</th></tr></thead><tbody>{results.map(object => <tr key={object.dia_object_id} className="clickable-row" onClick={() => setObjectId(object.dia_object_id)}><td><button className="object-link">{object.dia_object_id}</button></td><td>{Number(object.ra).toFixed(6)}°</td><td>{Number(object.dec).toFixed(6)}°</td><td>{Number.isFinite(Number(object.separation_arcsec)) ? `${Number(object.separation_arcsec).toFixed(2)}″` : '—'}</td><td>{object.n_dia_sources ?? '—'}</td><td>{object.last_alert_mjd_tai !== undefined ? <time title={`MJD ${Number(object.last_alert_mjd_tai).toFixed(5)}`}>{formatMjdDateTime(Number(object.last_alert_mjd_tai))}</time> : '—'}</td><td>{object.last_published_at ? <time>{formatDateTimeUtc(object.last_published_at)}</time> : '—'}</td></tr>)}</tbody></table></div>}{!loading && !error && results.length === 0 && <div className="empty-results"><Crosshair size={25} /><p>Search by object ID, sky position, classification, or the newest observations.</p></div>}{objectId !== null && <ObjectDetail id={objectId} onClose={() => setObjectId(null)} />}</section>
 }
 
 function Status() {
@@ -203,11 +117,14 @@ function Docs({ requestedDocument, onNavigate }: { requestedDocument: string; on
 }
 
 export default function App() {
-  const route = () => { const path = window.location.pathname, objectMatch = path.match(/^\/objects\/(\d+)\/?$/); return objectMatch ? { page: 'object' as const, document: '', objectId: objectMatch[1] } : path === '/docs' || path.startsWith('/docs/') ? { page: 'docs' as const, document: path === '/docs' ? '' : path.slice('/docs/'.length).split('/').map(decodeURIComponent).join('/') } : path === '/search' ? { page: 'search' as const, document: '' } : path === '/status' ? { page: 'status' as const, document: '' } : { page: 'calendar' as const, document: '' } }
+  const route = () => { const path = window.location.pathname, objectMatch = path.match(/^\/objects\/(\d+)\/?$/); return objectMatch ? { page: 'object' as const, document: '', objectId: objectMatch[1] } : path === '/docs' || path.startsWith('/docs/') ? { page: 'docs' as const, document: path === '/docs' ? '' : path.slice('/docs/'.length).split('/').map(decodeURIComponent).join('/') } : path === '/search' ? { page: 'search' as const, document: '', query: new URLSearchParams(window.location.search).get('q') ?? '' } : path === '/status' ? { page: 'status' as const, document: '' } : path === '/calendar' ? { page: 'calendar' as const, document: '' } : { page: 'home' as const, document: '' } }
   const [location, setLocation] = useState(route), [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('arandu-theme') === 'dark' ? 'dark' : 'light')
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('arandu-theme', theme) }, [theme])
-  useEffect(() => { const syncRoute = () => setLocation(route()); window.addEventListener('popstate', syncRoute); return () => window.removeEventListener('popstate', syncRoute) }, [])
+  useEffect(() => { const syncRoute = () => { setObjectId(null); setLocation(route()) }; window.addEventListener('popstate', syncRoute); return () => window.removeEventListener('popstate', syncRoute) }, [])
   const navigate = (path: string, replace = false) => { window.history[replace ? 'replaceState' : 'pushState']({}, '', path); setLocation(route()) }
+  const [objectId, setObjectId] = useState<string | null>(null)
+  const closeObject = useCallback(() => setObjectId(null), [])
   const page = location.page
-  return <div className="app-shell"><header><img src={theme === 'dark' ? '/assets/white_logo.png' : '/assets/logo.png'} alt="Arandu" className="header-logo" /><nav><button className={page === 'calendar' ? 'active' : ''} onClick={() => navigate('/')}><CalendarDays size={18} /> Calendar</button><button className={page === 'search' ? 'active' : ''} onClick={() => navigate('/search')}><Search size={18} /> Discovery</button><button className={page === 'status' ? 'active' : ''} onClick={() => navigate('/status')}><Activity size={18} /> Status</button><button className={page === 'docs' ? 'active' : ''} onClick={() => navigate('/docs')}><BookOpen size={18} /> Docs</button></nav><div className="user-menu"><button className="icon-button theme-toggle" title={`Use ${theme === 'light' ? 'dark' : 'light'} theme`} aria-label={`Use ${theme === 'light' ? 'dark' : 'light'} theme`} onClick={() => setTheme(value => value === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button></div></header>{page === 'calendar' ? <Calendar /> : page === 'search' ? <DiscoverySearch /> : page === 'status' ? <Status /> : page === 'object' ? <ObjectDetail id={location.objectId} onClose={() => navigate('/search')} /> : <Docs requestedDocument={location.document} onNavigate={(document, replace) => navigate(documentUrl(document), replace)} />}<footer className="site-footer"><div className="footer-main"><a className="cbpf-logo-link" href="https://www.gov.br/cbpf/pt-br" target="_blank" rel="noreferrer"><img src="https://ai-scope.cbpf.br/cbpf-logo.png" alt="CBPF" /></a><div className="footer-links"><a href="https://ai-scope.cbpf.br" target="_blank" rel="noreferrer">Powered by SCoPE-AI</a><a href="https://www.gov.br/cbpf/pt-br" target="_blank" rel="noreferrer">CBPF Official</a><a href="https://escola.cbpf.br/" target="_blank" rel="noreferrer">CBPF School</a></div></div><div className="footer-meta"><span>© 2026 Astronomy Data Smart System. All rights reserved.</span><span>Developed by <a href="https://github.com/schwarzam" target="_blank" rel="noreferrer">schwarzam</a></span></div></footer></div>
+  const runSearch = (query: string) => { navigate(`/search?q=${encodeURIComponent(query)}`); window.scrollTo({ top: 0 }) }
+  return <div className="app-shell"><header><button className="logo-button" onClick={() => navigate('/')} aria-label="Arandu home"><img src={theme === 'dark' ? '/assets/white_logo.png' : '/assets/logo.png'} alt="" className="header-logo" /></button><nav><button className={page === 'home' ? 'active' : ''} onClick={() => navigate('/')}><House size={18} /> Home</button><button className={page === 'calendar' ? 'active' : ''} onClick={() => navigate('/calendar')}><CalendarDays size={18} /> Calendar</button><button className={page === 'search' ? 'active' : ''} onClick={() => navigate('/search')}><Search size={18} /> Discovery</button><button className={page === 'status' ? 'active' : ''} onClick={() => navigate('/status')}><Activity size={18} /> Status</button><button className={page === 'docs' ? 'active' : ''} onClick={() => navigate('/docs')}><BookOpen size={18} /> Docs</button></nav><div className="user-menu"><button className="icon-button theme-toggle" title={`Use ${theme === 'light' ? 'dark' : 'light'} theme`} aria-label={`Use ${theme === 'light' ? 'dark' : 'light'} theme`} onClick={() => setTheme(value => value === 'light' ? 'dark' : 'light')}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button></div></header>{page === 'home' ? <Home onSearch={runSearch} onOpenObject={setObjectId} /> : page === 'calendar' ? <Calendar /> : page === 'search' ? <DiscoverySearch query={location.query ?? ''} onSearch={runSearch} onOpenObject={setObjectId} /> : page === 'status' ? <Status /> : page === 'object' ? <ObjectDetail id={location.objectId} onClose={() => navigate('/search')} /> : <Docs requestedDocument={location.document} onNavigate={(document, replace) => navigate(documentUrl(document), replace)} />}{objectId !== null && <ObjectDetail id={objectId} onClose={closeObject} />}<footer className="site-footer"><div className="footer-main"><a className="cbpf-logo-link" href="https://www.gov.br/cbpf/pt-br" target="_blank" rel="noreferrer"><img src="https://ai-scope.cbpf.br/cbpf-logo.png" alt="CBPF" /></a><div className="footer-links"><a href="https://ai-scope.cbpf.br" target="_blank" rel="noreferrer">Powered by SCoPE-AI</a><a href="https://www.gov.br/cbpf/pt-br" target="_blank" rel="noreferrer">CBPF Official</a><a href="https://escola.cbpf.br/" target="_blank" rel="noreferrer">CBPF School</a></div></div><div className="footer-meta"><span>© 2026 Astronomy Data Smart System. All rights reserved.</span><span>Developed by <a href="https://github.com/schwarzam" target="_blank" rel="noreferrer">schwarzam</a></span></div></footer></div>
 }

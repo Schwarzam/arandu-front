@@ -47,6 +47,7 @@ calendar_runner_task: asyncio.Task[None] | None = None
 MJD_EPOCH = date(1858, 11, 17)
 logger = logging.getLogger(__name__)
 adss_token = ADSS_SERVICE_TOKEN
+adss_login_rejected = False
 
 
 @contextlib.asynccontextmanager
@@ -84,16 +85,23 @@ class DiscoverySearch(BaseModel):
 
 
 async def adss_bearer_token(client: httpx.AsyncClient, *, force_refresh: bool = False) -> str | None:
-    """Return the configured ADSS token, logging in once when credentials are set."""
-    global adss_token
+    """Return an ADSS token, or None to use ADSS's public, anonymous access."""
+    global adss_token, adss_login_rejected
     if adss_token and not force_refresh:
         return adss_token
-    if not ADSS_SERVICE_USERNAME or not ADSS_SERVICE_PASSWORD:
+    adss_token = None
+    if adss_login_rejected or not ADSS_SERVICE_USERNAME or not ADSS_SERVICE_PASSWORD:
         return None
     response = await client.post(
         f"{ADSS_BASE_URL}/adss/v1/auth/login",
         data={"username": ADSS_SERVICE_USERNAME, "password": ADSS_SERVICE_PASSWORD},
     )
+    if response.status_code in {401, 403}:
+        # Portal queries are public, so bad credentials must not take it down.
+        # Remember the rejection to avoid a failed login on every query.
+        adss_login_rejected = True
+        logger.warning("ADSS rejected the service credentials; continuing without a token")
+        return None
     if response.status_code >= 400:
         logger.error("ADSS login failed with status %s", response.status_code)
         raise HTTPException(status_code=502, detail="ADSS authentication failed.")
@@ -111,11 +119,11 @@ async def adss_rows(query: str) -> list[dict[str, Any]]:
             token = await adss_bearer_token(client)
             headers = {"Authorization": f"Bearer {token}"} if token else {}
             result = await client.post(f"{ADSS_BASE_URL}/adss/sync", headers=headers, data={"query": query, "mode": "astroql"})
-            if result.status_code == 401 and (ADSS_SERVICE_USERNAME and ADSS_SERVICE_PASSWORD):
+            if result.status_code == 401 and token:
                 token = await adss_bearer_token(client, force_refresh=True)
                 result = await client.post(
                     f"{ADSS_BASE_URL}/adss/sync",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers={"Authorization": f"Bearer {token}"} if token else {},
                     data={"query": query, "mode": "astroql"},
                 )
         result.raise_for_status()
