@@ -5,7 +5,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
@@ -20,6 +19,9 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from astropy.io import fits
 import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
+
+from .discovery import QueryError, parse_discovery
+from .names import alert_name_condition, alert_targets, clean_name, names_at, nearest_by_name, resolve_outside
 
 ADSS_BASE_URL = os.getenv("ADSS_BASE_URL", "https://ai-scope.cbpf.br").rstrip("/")
 ADSS_SERVICE_TOKEN = os.getenv("ADSS_SERVICE_TOKEN")
@@ -45,6 +47,7 @@ calendar_cache: dict[str, dict[str, Any]] = {}
 calendar_jobs: set[tuple[str, str]] = set()
 calendar_runner_task: asyncio.Task[None] | None = None
 MJD_EPOCH = date(1858, 11, 17)
+NAME_RADIUS_ARCSEC = 10
 logger = logging.getLogger(__name__)
 adss_token = ADSS_SERVICE_TOKEN
 adss_login_rejected = False
@@ -126,6 +129,8 @@ async def adss_rows(query: str) -> list[dict[str, Any]]:
                     headers={"Authorization": f"Bearer {token}"} if token else {},
                     data={"query": query, "mode": "astroql"},
                 )
+        if result.status_code == 400 and "query_timeout" in result.text:
+            raise HTTPException(status_code=504, detail="This search took too long. Narrow it with a date or a smaller position radius.")
         result.raise_for_status()
         rows = pq.read_table(BytesIO(result.content)).to_pylist()
         # JavaScript numbers cannot represent the full range of PostgreSQL
@@ -281,7 +286,14 @@ def documentation_index():
     if not DOCS_DIR.exists():
         return {"documents": []}
     documents = []
-    for file in sorted(DOCS_DIR.rglob("*.md")):
+    # docs/order.json lists the reading order; unlisted pages follow by name.
+    try:
+        order = json.loads((DOCS_DIR / "order.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        order = []
+    position = {path: index for index, path in enumerate(order)} if isinstance(order, list) else {}
+    files = sorted(DOCS_DIR.rglob("*.md"), key=lambda file: (position.get(file.relative_to(DOCS_DIR).as_posix(), len(position)), file.as_posix()))
+    for file in files:
         relative = file.relative_to(DOCS_DIR).as_posix()
         title = next((line.removeprefix("# ").strip() for line in file.read_text(encoding="utf-8").splitlines() if line.startswith("# ")), file.stem.replace("-", " ").title())
         documents.append({"path": relative, "title": title, "section": str(Path(relative).parent) if Path(relative).parent != Path(".") else "General"})
@@ -430,6 +442,13 @@ async def calendar(start: date = Query(...), end: date = Query(...)):
     return {"start": start, "end": end, "pending": pending, "days": days}
 
 
+def separation_arcsec(ra0: float, dec0: float, ra: float, dec: float) -> float:
+    """Haversine distance, which stays accurate for tiny separations."""
+    ra0, dec0, ra, dec = np.deg2rad([ra0, dec0, ra, dec])
+    half = np.sin((dec - dec0) / 2) ** 2 + np.cos(dec0) * np.cos(dec) * np.sin((ra - ra0) / 2) ** 2
+    return float(np.rad2deg(2 * np.arcsin(np.sqrt(min(half, 1.0)))) * 3600)
+
+
 @app.post("/api/search/cone")
 async def cone_search(payload: ConeSearch):
     radius_deg = payload.radius_arcsec / 3600.0
@@ -446,11 +465,8 @@ async def cone_search(payload: ConeSearch):
     """)
     # AstroQL's cone predicate stays index-friendly.  Compute display-only
     # angular separations locally so this works across ADSS deployments.
-    ra0, dec0 = np.deg2rad([payload.ra, payload.dec])
     for item in result:
-        ra, dec = np.deg2rad([float(item["ra"]), float(item["dec"])])
-        cosine = np.sin(dec0) * np.sin(dec) + np.cos(dec0) * np.cos(dec) * np.cos(ra - ra0)
-        item["separation_arcsec"] = float(np.rad2deg(np.arccos(np.clip(cosine, -1, 1))) * 3600)
+        item["separation_arcsec"] = separation_arcsec(payload.ra, payload.dec, float(item["ra"]), float(item["dec"]))
     result = await enrich_search_objects(result)
     result.sort(key=lambda item: item["separation_arcsec"])
     response: dict[str, Any] = {"objects": result}
@@ -462,12 +478,6 @@ async def cone_search(payload: ConeSearch):
 def object_ids_from_rows(rows: list[dict[str, Any]]) -> list[int]:
     """Keep source-query object ids in their time-ranked order."""
     return list(dict.fromkeys(int(row["dia_object_id"]) for row in rows if row.get("dia_object_id") is not None))
-
-
-def enrichment_label(value: Any) -> str | None:
-    if isinstance(value, dict) and value.get("label") is not None:
-        return str(value["label"])
-    return None
 
 
 async def objects_by_ids(object_ids: list[int]) -> list[dict[str, Any]]:
@@ -516,68 +526,91 @@ async def enrich_search_objects(objects: list[dict[str, Any]]) -> list[dict[str,
 @app.post("/api/search/discovery")
 async def discovery_search(payload: DiscoverySearch):
     """Search objects through a concise, allow-listed discovery language."""
-    query = payload.query.strip()
-    point_pattern = re.compile(r"\b(?:points|min_points)\s*:\s*(\d+)\b", flags=re.IGNORECASE)
-    point_matches = list(point_pattern.finditer(query))
-    min_points = None
-    cone_query = query
-    if point_matches:
-        if len(point_matches) > 1:
-            raise HTTPException(status_code=422, detail="Use the points filter at most once.")
-        min_points = int(point_matches[0].group(1))
-        cone_query = point_pattern.sub("", query).strip()
-    # The optional /3600 suffix is accepted for old saved examples, but the
-    # radius value itself is already interpreted as arcseconds.
-    cone_match = re.fullmatch(r"(?:cone:\s*)?([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(?:\s*/\s*3600)?", cone_query, flags=re.IGNORECASE)
-    if cone_match:
-        ra, dec, radius_arcsec = (float(value) for value in cone_match.groups())
-        if not 0 <= ra < 360 or not -90 <= dec <= 90 or not 0 < radius_arcsec <= 7200:
-            raise HTTPException(status_code=422, detail="Use RA 0–360, Dec −90–90, and a radius up to 7200 arcsec.")
-        return await cone_search(ConeSearch(ra=ra, dec=dec, radius_arcsec=radius_arcsec, limit=payload.limit, min_points=min_points))
-    if point_matches:
-        raise HTTPException(status_code=422, detail="Use points:N with a cone search, for example 0.1 0.1 10 points:20.")
-
-    directive_pattern = re.compile(r"(classification|last|id)\s*:\s*([A-Za-z0-9_.-]+)", flags=re.IGNORECASE)
-    directives = {match.group(1).lower(): match.group(2) for match in directive_pattern.finditer(query)}
-    if directives and not directive_pattern.sub("", query).strip():
-        if len(directives) != len(list(directive_pattern.finditer(query))):
-            raise HTTPException(status_code=422, detail="Use each search filter at most once.")
-        object_id = directives.get("id")
-        if object_id is not None:
-            if len(directives) != 1:
-                raise HTTPException(status_code=422, detail="Use id: by itself for an exact object lookup.")
-            if not object_id.isdecimal() or int(object_id) < 1:
-                raise HTTPException(status_code=422, detail="The number after id: must be a positive integer.")
-            return {
-                "objects": await objects_by_ids([int(object_id)]),
-                "description": f"Object ID {object_id}",
-            }
-        last_value = directives.get("last")
-        if last_value is not None and not last_value.isdecimal():
-            raise HTTPException(status_code=422, detail="The number after last: must be an integer.")
-        count = min(int(last_value) if last_value is not None else payload.limit, payload.limit)
-        if count < 1:
-            raise HTTPException(status_code=422, detail="The number after last: must be at least one.")
-        classification = directives.get("classification")
-        if not classification:
-            rows = await adss_rows(f"""
-                SELECT TOP {count} dia_object_id FROM arandu.dia_source
-                ORDER BY midpoint_mjd DESC
-            """)
-            return {"objects": await objects_by_ids(object_ids_from_rows(rows)), "description": f"Newest {count} detections"}
+    try:
+        search = parse_discovery(payload.query, payload.limit)
+    except QueryError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    description = " · ".join(search.description)
+    if search.object_id is not None:
+        return {"objects": await objects_by_ids([search.object_id]), "description": description, "filtered": False}
+    if search.newest_only:
+        # Reading the newest detections by index avoids grouping the whole table.
         rows = await adss_rows(f"""
-            SELECT TOP {count * 40} s.dia_object_id, e.value
-            FROM arandu.enrichment e JOIN arandu.dia_source s USING (dia_source_id)
-            ORDER BY s.midpoint_mjd DESC
+            SELECT TOP {search.limit} dia_object_id FROM arandu.dia_source
+            ORDER BY midpoint_mjd DESC
         """)
-        matched_rows = [row for row in rows if enrichment_label(row.get("value")) == classification]
-        description = f"Objects classified as {classification}"
-        if "last" in directives:
-            description = f"Newest {count} matching observations · {description}"
-        result_rows = matched_rows[:count] if "last" in directives else matched_rows
-        return {"objects": await objects_by_ids(object_ids_from_rows(result_rows)[:payload.limit]), "description": description}
+        return {"objects": await objects_by_ids(object_ids_from_rows(rows)), "description": f"newest {search.limit} detections", "filtered": False}
 
-    raise HTTPException(status_code=422, detail="Try id:<object-id>, a cone such as 0.1 0.1 10, classification:<label>, or last:<count>.")
+    rows = await adss_rows(search.sql())
+    matches = {int(row["dia_object_id"]): row for row in rows if row.get("dia_object_id") is not None}
+    objects = await objects_by_ids(list(matches))
+    for item in objects:
+        match = matches[int(item["dia_object_id"])]
+        item["matched_mjd_tai"] = match["matched_mjd"]
+        if search.cone:
+            item["separation_arcsec"] = float(match["separation_deg"]) * 3600
+    return {"objects": objects, "description": description, "filtered": bool(search.filters.keys() - {"last"})}
+
+
+@app.get("/api/names/resolve")
+async def resolve_name(name: str = Query(min_length=2, max_length=80)):
+    """Find a name in stored alerts and outside services, then the Arandu objects there."""
+    cleaned = clean_name(name)
+    if cleaned is None:
+        raise HTTPException(status_code=422, detail="Names use letters, numbers, spaces, and + - . * [ ] ( ) ' /")
+    alert_rows, outside = await asyncio.gather(
+        adss_rows(f"""
+            SELECT TOP 500 s.dia_object_id, s.midpoint_mjd, a.ned_matches, a.lvs_matches, a.ss_matches
+            FROM arandu.alert AS a JOIN arandu.dia_source AS s ON s.dia_source_id = a.dia_source_id
+            WHERE {alert_name_condition(cleaned)} AND s.dia_object_id IS NOT NULL
+        """),
+        resolve_outside(cleaned),
+    )
+    separations: dict[int, float] = {}
+    listed = []
+    for row in alert_rows:
+        found = alert_targets(row, cleaned)
+        listed += found
+        distances = [item["separation_arcsec"] for item in found if item["separation_arcsec"] is not None]
+        object_id = int(row["dia_object_id"])
+        separations[object_id] = min([separations.get(object_id, float("inf")), *distances])
+
+    # An alert's catalogue entry repeats what SIMBAD or NED return for the name.
+    known = [{**item, "separation_arcsec": None} for item in nearest_by_name(listed)]
+    outside_names = {(item["source"], item["name"]) for item in outside["targets"]}
+    targets = [*outside["targets"], *(item for item in known if (item["source"], item["name"]) not in outside_names)]
+    moving = any(item["source"] == "Solar System" for item in known)
+    place = next((item for item in targets if item["ra"] is not None and item["dec"] is not None), None)
+    if place and not moving:
+        search = parse_discovery(f"{place['ra'] % 360:.7f} {place['dec']:.7f} {NAME_RADIUS_ARCSEC}", 100)
+        for row in await adss_rows(search.sql()):
+            object_id = int(row["dia_object_id"])
+            separations[object_id] = min(separations.get(object_id, float("inf")), float(row["separation_deg"]) * 3600)
+    ordered = sorted(separations, key=separations.__getitem__)[:100]
+    objects = await objects_by_ids(ordered)
+    for item in objects:
+        distance = separations[int(item["dia_object_id"])]
+        item["separation_arcsec"] = distance if np.isfinite(distance) else None
+    return {"name": cleaned, "targets": targets, "unavailable": outside["unavailable"], "radius_arcsec": NAME_RADIUS_ARCSEC, "moving": moving, "objects": objects}
+
+
+@app.get("/api/objects/{object_id}/names")
+async def object_names(object_id: int):
+    """List names near an object, from its alerts and from outside surveys."""
+    rows = await adss_rows(f"""
+        SELECT TOP 100 s.ra, s.dec, a.ned_matches, a.lvs_matches, a.ss_matches
+        FROM arandu.dia_source AS s JOIN arandu.alert AS a ON a.dia_source_id = s.dia_source_id
+        WHERE s.dia_object_id = {object_id} ORDER BY s.midpoint_mjd DESC
+    """)
+    if not rows:
+        return {"names": [], "unavailable": []}
+    ra, dec = float(rows[0]["ra"]), float(rows[0]["dec"])
+    outside = await names_at(ra, dec)
+    names = [item for row in rows for item in alert_targets(row)]
+    for item in outside["targets"]:
+        distance = separation_arcsec(ra, dec, item["ra"], item["dec"]) if item["ra"] is not None and item["dec"] is not None else None
+        names.append({**item, "separation_arcsec": distance})
+    return {"names": nearest_by_name(names)[:30], "unavailable": outside["unavailable"]}
 
 
 @app.get("/api/objects/{object_id}")

@@ -1,16 +1,12 @@
 # Pipeline
 
-## Current input
-
-For now, the producer creates fake alerts using the [RAPID v01.00 Avro schema](https://github.com/Schwarzam/arandu/blob/main/arandu/producer.py#L121-L329). This is used to test ingestion and database behavior under load. It is not telescope input.
-
 ## Flow
 
 `producer → Redis → enricher → Redis → worker → AI-SCOPE`
 
 ![Pipeline flow](pipeline-flow.png)
 
-1. The producer encodes a fake RAPID alert and adds it to `rapid:alerts`.
+1. The producer adds each RAPID alert, in [Avro format](https://github.com/Schwarzam/arandu/blob/main/arandu/producer.py#L121-L329), to `rapid:alerts`.
 2. The enricher reads the raw stream, runs the modules configured in `ENRICHER_PLUGINS`, and adds the alert and enrichment metadata to `rapid:alerts:enriched`.
 3. The worker reads the enriched stream, decodes the Avro payload, and writes the records to the AI-SCOPE database.
 4. AI-SCOPE stores and manages the data, including database indexes and query services.
@@ -88,53 +84,6 @@ The database uses PostgreSQL 17 with `pgsphere` and `q3c` for astronomical coord
 
 Arandu writes alert and enrichment records to this database through the worker. Other Arandu components query the same data through the AI-SCOPE services.
 
-This separates alert processing from database and query management:
-
-`Arandu → ingestion and enrichment`
-
-`AI-SCOPE → storage, indexing, queries, and data access`
-
 ## Data access
 
-Data stored by Arandu in AI-SCOPE can be accessed through two interfaces.
-
-### Arandu website
-
-The web interface provides access to alerts and associated data:
-
-https://arandu-portal.cbpf.br/
-
-It can be used to inspect alert records, source information, enrichment results, light curves, and FITS cutouts.
-
-The website obtains its data from the AI-SCOPE ecosystem rather than maintaining a separate alert database.
-
-### Python client
-
-The Python client provides programmatic access to Arandu data.
-
-Documentation:
-
-https://arandu-portal.cbpf.br/docs/python-arandu/main
-
-The client can be used to query alerts, sources, histories, and enrichment results through the data services provided by AI-SCOPE.
-
-This allows the same stored data to be accessed through either the web interface or Python without creating separate data stores.
-
-## Data path
-
-The complete data path is:
-
-`RAPID alert`
-→ `producer`
-→ `rapid:alerts`
-→ `enrichers`
-→ `rapid:alerts:enriched`
-→ `worker`
-→ `AI-SCOPE`
-→ `Arandu website / Python client`
-
-Redis handles communication between processing stages.
-
-AI-SCOPE stores and serves the resulting data.
-
-The Arandu website and Python client provide user access to the data.
+The portal and the [Python client](../[python]%20arandu/main.md) read the same data through AI-SCOPE. Neither keeps a separate alert database.

@@ -2,7 +2,7 @@ import { Children, isValidElement, type ReactNode, useEffect, useRef, useState }
 
 export type DayTotal = { day: string; detections: number }
 export type Document = { path: string; title: string; section: string }
-export type SearchObject = { dia_object_id: string; ra: number; dec: number; n_dia_sources?: number; separation_arcsec?: number; last_alert_dia_source_id?: string; last_alert_mjd_tai?: number; last_published_at?: string }
+export type SearchObject = { dia_object_id: string; ra: number; dec: number; n_dia_sources?: number; separation_arcsec?: number; last_dia_source_mjd_tai?: number; last_alert_dia_source_id?: string; last_alert_mjd_tai?: number; last_published_at?: string; matched_mjd_tai?: number }
 export type Source = { dia_source_id: string; midpoint_mjd_tai: number; band?: string; psf_flux?: number; psf_flux_err?: number; snr?: number; reliability?: number; ra?: number; dec?: number; published_at?: string; cutout_science?: string; cutout_template?: string; cutout_difference?: string }
 export type Enrichment = { enrichment_id: string; dia_source_id: string; enricher_name: string; version: string; value?: { label?: string; score?: number; [key: string]: unknown }; additionals?: unknown; enriched_at?: string }
 export type ObjectDetails = { object: SearchObject; sources: Source[]; enrichments: Enrichment[] }

@@ -12,8 +12,10 @@ In practical terms, Arandu helps users:
 
 - explore alerts and their associated astronomical objects;
 - inspect multi-band photometry and science, template, and difference-image cutouts;
-- find objects by sky position, recent activity, or classification;
+- find objects by position, date, band, reliability, catalogue match, or classification;
 - use enriched alerts for follow-up and scientific analysis.
+
+To begin, read [Using the portal](using-arandu.md) or go straight to [Searching](searching.md).
 
 ## RAPID and Roman alerts
 
@@ -27,7 +29,7 @@ Arandu is a joint initiative of the Laboratory of Artificial Intelligence for Sc
 
 The broker is integrated with the AI-SCOPE database. Incoming alerts are processed in memory, where scientific enrichment—including real-versus-artifact classification, catalogue crossmatches, and related analysis—can be applied before results are stored. The alert stream is available in real time through Kafka.
 
-Arandu and AI-SCOPE catalogues can also be accessed through an API using the Python `adss` package. A dedicated Arandu package is in development.
+Arandu and AI-SCOPE catalogues can also be used from [Python](../[python]%20arandu/main.md).
 
 ## Goals
 

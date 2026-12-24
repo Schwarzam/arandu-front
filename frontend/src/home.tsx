@@ -7,6 +7,7 @@ const FIELD_COUNT = 40
 const CARD_COUNT = 6
 const REFRESH_MS = 60_000
 
+const mjdDay = (mjd: number) => new Date((Math.floor(mjd) - 40587) * 86_400_000).toISOString().slice(0, 10)
 const relativeFormat = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
 function relativeTime(date: Date) {
   const seconds = (date.getTime() - Date.now()) / 1000
@@ -100,7 +101,7 @@ export default function Home({ onSearch, onOpenObject }: { onSearch: (query: str
         <h1>The changing sky, seen by Roman</h1>
         <p>Arandu receives alerts from the Roman Space Telescope and makes them searchable, with light curves, cutouts and classifications.</p>
         <SearchBox onSearch={onSearch} />
-        <div className="hero-shortcuts"><button onClick={() => onSearch('last:25')}>Newest 25 detections</button>{newest && <button onClick={() => onSearch(`${Number(newest.ra).toFixed(5)} ${Number(newest.dec).toFixed(5)} 60`)}>Within 1′ of the latest alert</button>}</div>
+        <div className="hero-shortcuts">{newest?.last_dia_source_mjd_tai != null && <button onClick={() => onSearch(`date:${mjdDay(Number(newest.last_dia_source_mjd_tai))} reliability:0.9`)}>Best of the latest night</button>}<button onClick={() => onSearch('last:25')}>Newest 25 detections</button>{newest && <button onClick={() => onSearch(`${Number(newest.ra).toFixed(5)} ${Number(newest.dec).toFixed(5)} 60`)}>Within 1′ of the latest alert</button>}</div>
       </div>
       <SkyField objects={objects} highlighted={highlighted} onHighlight={setHighlighted} onOpen={onOpenObject} />
     </section>
